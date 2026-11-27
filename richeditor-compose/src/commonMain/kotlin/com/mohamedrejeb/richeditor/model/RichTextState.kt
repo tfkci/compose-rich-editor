@@ -61,8 +61,6 @@ import kotlin.reflect.KClass
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private val RichTextStateHistoryClockStart = kotlin.time.TimeSource.Monotonic.markNow()
-
 // Window after a physical key press during which a caret step is treated as
 // keyboard navigation rather than an IME batch edit (#779).
 private const val PhysicalKeyNavigationWindowMs = 300L
@@ -116,8 +114,16 @@ public class RichTextState internal constructor(
     )
 
     /**
+        clock = { historyClock() },
      * When true, mutating entry points skip history capture. Used while restoring a
      * snapshot (so the restore itself is not recorded) and as a public opt-out for
+    /**
+     * The single time source of this state: undo coalescing (both the before-commit timestamp
+     * and the after-commit note) and the IME / key-event timing windows read it. Replaceable
+     * for tests.
+     */
+    internal var historyClock: () -> Long = RichTextHistory.DefaultClock
+
      * internal replays.
      */
     private var suppressHistoryRecording: Boolean = false
@@ -2784,8 +2790,7 @@ public class RichTextState internal constructor(
         }
     }
 
-    private fun currentMonotonicMs(): Long =
-        RichTextStateHistoryClockStart.elapsedNow().inWholeMilliseconds
+    private fun currentMonotonicMs(): Long = historyClock()
 
     /**
      * Recompute [activeTriggerQuery] from the current text + caret + registered triggers.
