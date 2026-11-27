@@ -61,52 +61,50 @@ internal class IosRichTextClipboardManager(
     }
 
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-        if (!richTextState.config.richClipboardEnabled) {
-            val copySelection = richTextState.copySelection
-            if (clipEntry == null || copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(clipEntry)
-                return
-            }
-            // The raw ClipEntry carries the editor's internal rendering (paragraphs joined
-            // by spaces, list prefixes included); a plain-text copy must use toText.
-            clipboard.nativeClipboard.string = richTextState.toText(copySelection)
-            return
-        }
-
         if (clipEntry == null) {
             clipboard.setClipEntry(null)
             return
         }
 
         try {
-            val copySelection = richTextState.copySelection
+            // The incoming ClipEntry's text is not readable here; the plan then relies on the
+            // content captured at selection removal (cut) or on the current selection (copy).
+            when (val plan = richTextState.planClipboardWrite(incomingText = null)) {
+                null ->
+                    clipboard.setClipEntry(clipEntry)
 
-            if (copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(null)
-                return
-            }
+                else -> {
+                    val html = plan.second
+                    val text = plan.first
+                    val pasteboard = clipboard.nativeClipboard
 
-            val html = richTextState.toHtml(copySelection)
-            val text = richTextState.toText(copySelection)
-            val pasteboard = clipboard.nativeClipboard
+                    if (html == null) {
+                        // The raw ClipEntry carries the editor's internal rendering; a
+                        // plain-text copy must use toText.
+                        pasteboard.string = text
+                        return
+                    }
 
-            val htmlData = NSString.create(string = html)
-                .dataUsingEncoding(NSUTF8StringEncoding)
-            val textData = NSString.create(string = text)
-                .dataUsingEncoding(NSUTF8StringEncoding)
+                    val htmlData = NSString.create(string = html)
+                        .dataUsingEncoding(NSUTF8StringEncoding)
+                    val textData = NSString.create(string = text)
+                        .dataUsingEncoding(NSUTF8StringEncoding)
 
-            if (htmlData != null && textData != null) {
-                pasteboard.items = listOf(
-                    mapOf(
-                        HTML_UTI to htmlData,
-                        PLAIN_TEXT_UTI to textData,
-                    )
-                )
-            } else {
-                pasteboard.string = text
+                    if (htmlData != null && textData != null) {
+                        pasteboard.items = listOf(
+                            mapOf(
+                                HTML_UTI to htmlData,
+                                PLAIN_TEXT_UTI to textData,
+                            )
+                        )
+                    } else {
+                        pasteboard.string = text
+                    }
+                }
             }
         } catch (e: Exception) {
             e.printStackTrace()
+            clipboard.setClipEntry(clipEntry)
         }
     }
 

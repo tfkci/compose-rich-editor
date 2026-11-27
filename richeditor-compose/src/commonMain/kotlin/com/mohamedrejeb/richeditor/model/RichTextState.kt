@@ -69,6 +69,9 @@ private const val PhysicalKeyNavigationWindowMs = 300L
 // is treated as the follow-up of a split suggestion-pick batch (#779).
 private const val ImeEditFollowUpWindowMs = 300L
 
+// How long after a selection removal a clipboard write may still be attributed to it.
+private const val RemovedSelectionClipMaxAgeMs = 5_000L
+
 /**
  * Keeps a selection gesture live across Android's press Cancel at long-press start
  * and short mid-drag pauses.
@@ -111,12 +114,9 @@ public class RichTextState internal constructor(
         host = HistoryHostImpl(),
         limit = historyLimit,
         coalesceWindowMs = coalesceWindowMs,
+        clock = { historyClock() },
     )
 
-    /**
-        clock = { historyClock() },
-     * When true, mutating entry points skip history capture. Used while restoring a
-     * snapshot (so the restore itself is not recorded) and as a public opt-out for
     /**
      * The single time source of this state: undo coalescing (both the before-commit timestamp
      * and the after-commit note) and the IME / key-event timing windows read it. Replaceable
@@ -124,6 +124,9 @@ public class RichTextState internal constructor(
      */
     internal var historyClock: () -> Long = RichTextHistory.DefaultClock
 
+    /**
+     * When true, mutating entry points skip history capture. Used while restoring a
+     * snapshot (so the restore itself is not recorded) and as a public opt-out for
      * internal replays.
      */
     private var suppressHistoryRecording: Boolean = false
@@ -190,6 +193,60 @@ public class RichTextState internal constructor(
             if (!lastNonCollapsedSelection.collapsed) return lastNonCollapsedSelection
             return null
         }
+
+    /**
+     * What a pure selection removal (Compose's cut: the selected range is deleted by
+     * `onValueChange`, and only afterwards `Clipboard.setClipEntry` runs) took out of the
+     * document. By then the text is already mutated and the selection collapsed, so the
+     * clipboard managers could no longer rebuild the clip from [copySelection].
+     * Cleared by the next value change.
+     */
+    internal class RemovedSelectionClip(
+        /** The removed range exactly as the text field displayed it (the foundation's ClipEntry text). */
+        val displayText: String,
+        val plainText: String,
+        /** Null when the rich clipboard is disabled. */
+        val html: String?,
+        val capturedAtMs: Long,
+    )
+
+    private var removedSelectionClip: RemovedSelectionClip? = null
+
+    /**
+     * Returns and consumes the content removed by the most recent selection removal when
+     * it is still fresh and [incomingText] (the text of the clip being written, if known)
+     * is that content.
+     */
+    internal fun takeRemovedSelectionClip(incomingText: String?): RemovedSelectionClip? {
+        val clip = removedSelectionClip ?: return null
+        if (currentMonotonicMs() - clip.capturedAtMs > RemovedSelectionClipMaxAgeMs) {
+            removedSelectionClip = null
+            return null
+        }
+        if (incomingText != null && incomingText.normalizeNewlines() != clip.displayText.normalizeNewlines())
+            return null
+        removedSelectionClip = null
+        return clip
+    }
+
+    private fun captureRemovedSelection(old: TextFieldValue, new: TextFieldValue) {
+        val selection = old.selection
+        if (selection.collapsed || !new.selection.collapsed) return
+        if (new.text.length != old.text.length - selection.length) return
+        if (new.selection.start != selection.min) return
+        if (!new.text.regionMatches(0, old.text, 0, selection.min)) return
+        if (!new.text.regionMatches(selection.min, old.text, selection.max, old.text.length - selection.max)) return
+        try {
+            removedSelectionClip = RemovedSelectionClip(
+                displayText = old.text.substring(selection.min, selection.max),
+                plainText = toText(selection),
+                html = if (config.richClipboardEnabled) toHtml(selection) else null,
+                capturedAtMs = currentMonotonicMs(),
+            )
+        } catch (_: Exception) {
+            removedSelectionClip = null
+        }
+    }
 
     /**
      * Whether the text field is currently focused.
@@ -2114,6 +2171,11 @@ public class RichTextState internal constructor(
     }
 
     internal fun onTextFieldValueChange(newTextFieldValue: TextFieldValue) {
+        // Must run before any mutation: the removed content is read from the pre-change tree.
+        removedSelectionClip = null
+        if (!textFieldValue.selection.collapsed)
+            captureRemovedSelection(textFieldValue, newTextFieldValue)
+
         // Classify the change for history before any mutation happens.
         // With rich clipboard disabled, stashed HTML is ignored and the pasted text flows
         // through the normal insertion path, inheriting styles at the caret like typed text.

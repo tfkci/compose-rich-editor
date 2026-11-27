@@ -70,42 +70,30 @@ internal class JsRichTextClipboardManager(
     }
 
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-        if (!richTextState.config.richClipboardEnabled) {
-            val copySelection = richTextState.copySelection
-            if (clipEntry == null || copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(clipEntry)
-                return
-            }
-            // The raw ClipEntry carries the editor's internal rendering (paragraphs joined
-            // by spaces, list prefixes included); a plain-text copy must use toText.
-            try {
-                val item = createTextClipboardItem(richTextState.toText(copySelection))
-                clipboard.nativeClipboard.write(item).await<Nothing>()
-            } catch (e: Exception) {
-                clipboard.setClipEntry(clipEntry)
-            }
-            return
-        }
-
         if (clipEntry == null) {
             clipboard.setClipEntry(null)
             return
         }
 
         try {
-            val copySelection = richTextState.copySelection
+            // The incoming ClipEntry's text is not readable here; the plan then relies on the
+            // content captured at selection removal (cut) or on the current selection (copy).
+            when (val plan = richTextState.planClipboardWrite(incomingText = null)) {
+                null ->
+                    clipboard.setClipEntry(clipEntry)
 
-            if (copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(null)
-                return
+                else -> {
+                    val html = plan.second
+                    // With the rich clipboard off, a plain-text copy must use toText: the raw
+                    // ClipEntry carries the editor's internal rendering.
+                    val item =
+                        if (html != null) createHtmlClipboardItem(html, plan.first)
+                        else createTextClipboardItem(plan.first)
+                    clipboard.nativeClipboard.write(item).await<Nothing>()
+                }
             }
-
-            val html = richTextState.toHtml(copySelection)
-            val text = richTextState.toText(copySelection)
-
-            val clipboardItem = createHtmlClipboardItem(html, text)
-            clipboard.nativeClipboard.write(clipboardItem).await<Nothing>()
         } catch (e: Exception) {
+            e.printStackTrace()
             // Fall back to default clipboard behavior
             clipboard.setClipEntry(clipEntry)
         }

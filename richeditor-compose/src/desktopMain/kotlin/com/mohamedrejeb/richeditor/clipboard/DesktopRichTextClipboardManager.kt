@@ -66,47 +66,49 @@ internal class DesktopRichTextClipboardManager(
     }
 
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-        if (!richTextState.config.richClipboardEnabled) {
-            val copySelection = richTextState.copySelection
-            if (clipEntry == null || copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(clipEntry)
-                return
-            }
-            // The raw ClipEntry carries the editor's internal rendering (paragraphs joined
-            // by spaces, list prefixes included); a plain-text copy must use toText.
-            awtClipboard?.setContents(StringSelection(richTextState.toText(copySelection)), null)
-            return
-        }
-
         if (clipEntry == null) {
             clipboard.setClipEntry(null)
             return
         }
 
-        val copySelection = richTextState.copySelection
-
-        if (copySelection == null || copySelection.collapsed) {
-            clipboard.setClipEntry(null)
-            return
+        val incomingText = try {
+            (clipEntry.nativeClipEntry as? Transferable)
+                ?.takeIf { it.isDataFlavorSupported(DataFlavor.stringFlavor) }
+                ?.getTransferData(DataFlavor.stringFlavor) as? String
+        } catch (e: Exception) {
+            null
         }
 
-        val html = richTextState.toHtml(copySelection)
-        val text = richTextState.toText(copySelection)
+        when (val plan = richTextState.planClipboardWrite(incomingText)) {
+            null ->
+                clipboard.setClipEntry(clipEntry)
 
-        val htmlSelection = object : StringSelection(html), Transferable {
-            override fun getTransferDataFlavors(): Array<DataFlavor> =
-                arrayOf(DataFlavor.fragmentHtmlFlavor, DataFlavor.stringFlavor)
+            else -> {
+                val html = plan.second
+                val text = plan.first
+                if (html == null) {
+                    // The raw ClipEntry carries the editor's internal rendering; a plain-text
+                    // copy must use toText.
+                    awtClipboard?.setContents(StringSelection(text), null)
+                    return
+                }
 
-            override fun isDataFlavorSupported(flavor: DataFlavor?): Boolean =
-                flavor in getTransferDataFlavors()
+                val htmlSelection = object : StringSelection(html), Transferable {
+                    override fun getTransferDataFlavors(): Array<DataFlavor> =
+                        arrayOf(DataFlavor.fragmentHtmlFlavor, DataFlavor.stringFlavor)
 
-            override fun getTransferData(flavor: DataFlavor?): Any = when (flavor) {
-                DataFlavor.fragmentHtmlFlavor -> html
-                DataFlavor.stringFlavor -> text
-                else -> throw UnsupportedOperationException("Unsupported flavor: $flavor")
+                    override fun isDataFlavorSupported(flavor: DataFlavor?): Boolean =
+                        flavor in getTransferDataFlavors()
+
+                    override fun getTransferData(flavor: DataFlavor?): Any = when (flavor) {
+                        DataFlavor.fragmentHtmlFlavor -> html
+                        DataFlavor.stringFlavor -> text
+                        else -> throw UnsupportedOperationException("Unsupported flavor: $flavor")
+                    }
+                }
+
+                awtClipboard?.setContents(htmlSelection, null)
             }
         }
-
-        awtClipboard?.setContents(htmlSelection, null)
     }
 }

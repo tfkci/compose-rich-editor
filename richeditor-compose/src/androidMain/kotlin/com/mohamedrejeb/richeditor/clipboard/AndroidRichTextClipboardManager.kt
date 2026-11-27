@@ -78,38 +78,36 @@ internal class AndroidRichTextClipboardManager(
     }
 
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-        if (!richTextState.config.richClipboardEnabled) {
-            val copySelection = richTextState.copySelection
-            if (clipEntry == null || copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(clipEntry)
-                return
-            }
-            // The raw ClipEntry carries the editor's internal rendering (paragraphs joined
-            // by spaces, list prefixes included); a plain-text copy must use toText.
-            val text = richTextState.toText(copySelection)
-            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("text", text)))
-            return
-        }
-
         if (clipEntry == null) {
             clipboard.setClipEntry(null)
             return
         }
 
         try {
-            val copySelection = richTextState.copySelection
+            val incomingText = clipEntry.clipData
+                .takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.text
+                ?.toString()
 
-            if (copySelection == null || copySelection.collapsed) {
-                clipboard.setClipEntry(null)
-                return
+            when (val plan = richTextState.planClipboardWrite(incomingText)) {
+                null ->
+                    clipboard.setClipEntry(clipEntry)
+
+                else -> {
+                    // With the rich clipboard off, a plain-text copy must use toText: the raw
+                    // ClipEntry carries the editor's internal rendering (paragraphs joined by
+                    // spaces, list prefixes included).
+                    val (text, html) = plan
+                    val newClipData =
+                        if (html != null) ClipData.newHtmlText("rich text", text, html)
+                        else ClipData.newPlainText("text", text)
+                    clipboard.setClipEntry(ClipEntry(newClipData))
+                }
             }
-
-            val html = richTextState.toHtml(copySelection)
-            val text = richTextState.toText(copySelection)
-            val newClipData = ClipData.newHtmlText("rich text", text, html)
-            clipboard.setClipEntry(ClipEntry(newClipData))
         } catch (e: Exception) {
             e.printStackTrace()
+            clipboard.setClipEntry(clipEntry)
         }
     }
 }
