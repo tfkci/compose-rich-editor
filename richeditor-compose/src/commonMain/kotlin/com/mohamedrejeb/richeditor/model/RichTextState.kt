@@ -205,7 +205,7 @@ public class RichTextState internal constructor(
         set(value) {
             if (value.min >= 0 && value.max <= textFieldValue.text.length) {
                 val newTextFieldValue = textFieldValue.copy(selection = value)
-                updateTextFieldValue(newTextFieldValue)
+                updateTextFieldValue(newTextFieldValue, keepStagedStylesOnNoOp = true)
             }
         }
 
@@ -2499,7 +2499,7 @@ public class RichTextState internal constructor(
         }
 
         // Update text field value
-        updateTextFieldValue()
+        updateTextFieldValue(keepStagedStylesOnNoOp = true)
     }
 
     /**
@@ -2566,8 +2566,18 @@ public class RichTextState internal constructor(
      * Handles updating the text field value and all the related states such as the [annotatedString] and [visualTransformation] to reflect the new text field value.
      *
      * @param newTextFieldValue the new text field value.
+     * @param keepStagedStylesOnNoOp host/IME-originated updates only: when the text and the
+     * selection are unchanged (composition-only change, focus-restore selection
+     * re-assignment, re-delivered value) the styles staged for the next typed character
+     * survive. Programmatic callers stage a style, apply it and rely on the clear below,
+     * so they leave this false.
      */
-    private fun updateTextFieldValue(newTextFieldValue: TextFieldValue = tempTextFieldValue) {
+    private fun updateTextFieldValue(
+        newTextFieldValue: TextFieldValue = tempTextFieldValue,
+        keepStagedStylesOnNoOp: Boolean = false,
+    ) {
+        val previousText = textFieldValue.text
+        val previousSelection = textFieldValue.selection
         tempTextFieldValue = newTextFieldValue
 
         if (!singleParagraphMode) {
@@ -2623,11 +2633,20 @@ public class RichTextState internal constructor(
             updateAnnotatedString(tempTextFieldValue)
         }
 
-        // Clear un-applied styles
-        toAddSpanStyle = SpanStyle()
-        toRemoveSpanStyle = SpanStyle()
-        toAddRichSpanStyle = RichSpanStyle.Default
-        toRemoveRichSpanStyleKClass = RichSpanStyle.Default::class
+        // Clear un-applied (staged) styles, but only when the text or the selection really
+        // changed. No-op updates (same text and selection, e.g. an IME composition-only
+        // change, a focus-restore selection re-assignment or a re-delivered value) must
+        // not drop a style staged for the next typed character.
+        if (
+            !keepStagedStylesOnNoOp ||
+            tempTextFieldValue.text != previousText ||
+            tempTextFieldValue.selection != previousSelection
+        ) {
+            toAddSpanStyle = SpanStyle()
+            toRemoveSpanStyle = SpanStyle()
+            toAddRichSpanStyle = RichSpanStyle.Default
+            toRemoveRichSpanStyleKClass = RichSpanStyle.Default::class
+        }
 
         // Update current span style
         updateCurrentSpanStyle()
