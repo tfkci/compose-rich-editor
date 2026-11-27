@@ -33,6 +33,9 @@ import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
 import androidx.compose.ui.util.fastForEachReversed
 import com.mohamedrejeb.richeditor.annotation.ExperimentalRichTextApi
+import com.mohamedrejeb.richeditor.document.RichTextDocument
+import com.mohamedrejeb.richeditor.document.RichTextDocumentDecoder
+import com.mohamedrejeb.richeditor.document.RichTextDocumentEncoder
 import com.mohamedrejeb.richeditor.model.history.CommitTrigger
 import com.mohamedrejeb.richeditor.model.history.RichTextHistory
 import com.mohamedrejeb.richeditor.model.history.RichTextHistoryHost
@@ -59,6 +62,14 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val RichTextStateHistoryClockStart = kotlin.time.TimeSource.Monotonic.markNow()
+
+// Window after a physical key press during which a caret step is treated as
+// keyboard navigation rather than an IME batch edit (#779).
+private const val PhysicalKeyNavigationWindowMs = 300L
+
+// Window after an IME edit during which a caret step over a paragraph separator
+// is treated as the follow-up of a split suggestion-pick batch (#779).
+private const val ImeEditFollowUpWindowMs = 300L
 
 /**
  * Keeps a selection gesture live across Android's press Cancel at long-press start
@@ -147,6 +158,13 @@ public class RichTextState internal constructor(
      * Consumed by [onTextFieldValueChange] on the next text addition (paste).
      */
     internal var pendingClipboardHtml: String? = null
+
+    /**
+     * The plain text of the same clipboard content as [pendingClipboardHtml], stashed by the
+     * platform clipboard managers. It is what the platform inserts on paste, so the next
+     * text change can be recognized as a paste structurally instead of by length growth.
+     */
+    internal var pendingClipboardPlainText: String? = null
 
     /**
      * The last non-collapsed selection. Updated whenever the selection changes from a
@@ -297,19 +315,20 @@ public class RichTextState internal constructor(
      * @throws IllegalArgumentException if [label] does not start with the trigger character.
      */
     @ExperimentalRichTextApi
-    public fun insertToken(triggerId: String, id: String, label: String): Unit = recordHistory(CommitTrigger.Structural) {
-        val query = _activeTriggerQuery
-        checkNotNull(query) { "No active trigger query to commit" }
-        check(query.triggerId == triggerId) {
-            "Active query is for '${query.triggerId}', not '$triggerId'"
+    public fun insertToken(triggerId: String, id: String, label: String): Unit =
+        recordHistory(CommitTrigger.Structural) {
+            val query = _activeTriggerQuery
+            checkNotNull(query) { "No active trigger query to commit" }
+            check(query.triggerId == triggerId) {
+                "Active query is for '${query.triggerId}', not '$triggerId'"
+            }
+            val trigger = findTrigger(triggerId)
+            checkNotNull(trigger) { "Trigger '$triggerId' is not registered" }
+            require(label.isNotEmpty() && label.first() == trigger.char) {
+                "Token label must start with trigger char '${trigger.char}', got '$label'"
+            }
+            performInsertToken(query = query, triggerId = triggerId, id = id, label = label)
         }
-        val trigger = findTrigger(triggerId)
-        checkNotNull(trigger) { "Trigger '$triggerId' is not registered" }
-        require(label.isNotEmpty() && label.first() == trigger.char) {
-            "Token label must start with trigger char '${trigger.char}', got '$label'"
-        }
-        performInsertToken(query = query, triggerId = triggerId, id = id, label = label)
-    }
 
     /**
      * Dismiss the active trigger query without inserting a token. Leaves the typed text in place
@@ -397,6 +416,21 @@ public class RichTextState internal constructor(
         private set
 
     private var lastPressPosition: Offset? by mutableStateOf(null)
+
+    // Monotonic timestamp of the last physical key press; distinguishes hardware
+    // caret navigation from IME batch edits in [isImeBoundarySpaceRefresh] (#779).
+    private var lastPhysicalKeyEventMs: Long? = null
+
+    internal fun notePhysicalKeyEvent() {
+        lastPhysicalKeyEventMs = currentMonotonicMs()
+    }
+
+    // Caret position and timestamp right after the last IME text edit or
+    // composition commit. Lets [isImeBoundarySpaceRefresh] recognize the split
+    // form of a suggestion pick, where the word commit and the trailing-space
+    // refresh arrive as separate value updates (#779).
+    private var lastImeEditCaret: Int = -1
+    private var lastImeEditMs: Long? = null
 
     // lastActivity keeps the gesture alive through Android's press Cancel at
     // long-press start; each routed non-collapsed selection change refreshes it.
@@ -569,6 +603,14 @@ public class RichTextState internal constructor(
             updateRichParagraphList()
         }
     )
+
+    /**
+     * Descriptors for app-defined [RichSpanStyle]s, consulted by the serialization carriers
+     * (JSON, HTML) when custom styles are exported or imported through this state. Register
+     * once per state; see [RichSpanStyleDescriptor].
+     */
+    @ExperimentalRichTextApi
+    public val spanStyleRegistry: RichSpanStyleRegistry = RichSpanStyleRegistry()
 
     init {
         updateRichParagraphList(initialRichParagraphList)
@@ -1264,12 +1306,13 @@ public class RichTextState internal constructor(
      * @see [addParagraphStyle]
      * @see [removeParagraphStyle]
      */
-    public fun toggleParagraphStyle(paragraphStyle: ParagraphStyle): Unit = recordHistory(CommitTrigger.Formatting) {
-        if (currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle))
-            removeParagraphStyle(paragraphStyle)
-        else
-            addParagraphStyle(paragraphStyle)
-    }
+    public fun toggleParagraphStyle(paragraphStyle: ParagraphStyle): Unit =
+        recordHistory(CommitTrigger.Formatting) {
+            if (currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle))
+                removeParagraphStyle(paragraphStyle)
+            else
+                addParagraphStyle(paragraphStyle)
+        }
 
     /**
      * Add new [ParagraphStyle] to the [currentParagraphStyle]
@@ -1285,29 +1328,31 @@ public class RichTextState internal constructor(
      * @see [removeParagraphStyle]
      * @see [toggleParagraphStyle]
      */
-    public fun addParagraphStyle(paragraphStyle: ParagraphStyle): Unit = recordHistory(CommitTrigger.Formatting) {
-        if (!currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle)) {
-            // If the selection is collapsed, we add the paragraph style to the paragraph containing the selection
-            if (selection.collapsed) {
-                val paragraph = getRichParagraphByTextIndex(selection.min - 1) ?: return@recordHistory
-                paragraph.paragraphStyle = paragraph.paragraphStyle.merge(paragraphStyle)
-                clearLineBreakContinuations(paragraph)
-            }
-            // If the selection is not collapsed, we add the paragraph style to all the paragraphs in the selection
-            else {
-                val paragraphs = getRichParagraphListByTextRange(selection)
-                if (paragraphs.isEmpty()) return@recordHistory
-                paragraphs.fastForEach {
-                    it.paragraphStyle = it.paragraphStyle.merge(paragraphStyle)
-                    clearLineBreakContinuations(it)
+    public fun addParagraphStyle(paragraphStyle: ParagraphStyle): Unit =
+        recordHistory(CommitTrigger.Formatting) {
+            if (!currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle)) {
+                // If the selection is collapsed, we add the paragraph style to the paragraph containing the selection
+                if (selection.collapsed) {
+                    val paragraph =
+                        getRichParagraphByTextIndex(selection.min - 1) ?: return@recordHistory
+                    paragraph.paragraphStyle = paragraph.paragraphStyle.merge(paragraphStyle)
+                    clearLineBreakContinuations(paragraph)
                 }
+                // If the selection is not collapsed, we add the paragraph style to all the paragraphs in the selection
+                else {
+                    val paragraphs = getRichParagraphListByTextRange(selection)
+                    if (paragraphs.isEmpty()) return@recordHistory
+                    paragraphs.fastForEach {
+                        it.paragraphStyle = it.paragraphStyle.merge(paragraphStyle)
+                        clearLineBreakContinuations(it)
+                    }
+                }
+                // We update the annotated string to reflect the changes
+                updateAnnotatedString()
+                // We update the current paragraph style to reflect the changes
+                updateCurrentParagraphStyle()
             }
-            // We update the annotated string to reflect the changes
-            updateAnnotatedString()
-            // We update the current paragraph style to reflect the changes
-            updateCurrentParagraphStyle()
         }
-    }
 
     /**
      * Remove an existing [ParagraphStyle] from the [currentParagraphStyle]
@@ -1323,29 +1368,31 @@ public class RichTextState internal constructor(
      * @see [addParagraphStyle]
      * @see [toggleParagraphStyle]
      */
-    public fun removeParagraphStyle(paragraphStyle: ParagraphStyle): Unit = recordHistory(CommitTrigger.Formatting) {
-        if (currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle)) {
-            // If the selection is collapsed, we remove the paragraph style from the paragraph containing the selection
-            if (selection.collapsed) {
-                val paragraph = getRichParagraphByTextIndex(selection.min - 1) ?: return@recordHistory
-                paragraph.paragraphStyle = paragraph.paragraphStyle.unmerge(paragraphStyle)
-                clearLineBreakContinuations(paragraph)
-            }
-            // If the selection is not collapsed, we remove the paragraph style from all the paragraphs in the selection
-            else {
-                val paragraphs = getRichParagraphListByTextRange(selection)
-                if (paragraphs.isEmpty()) return@recordHistory
-                paragraphs.fastForEach {
-                    it.paragraphStyle = it.paragraphStyle.unmerge(paragraphStyle)
-                    clearLineBreakContinuations(it)
+    public fun removeParagraphStyle(paragraphStyle: ParagraphStyle): Unit =
+        recordHistory(CommitTrigger.Formatting) {
+            if (currentParagraphStyle.isSpecifiedFieldsEquals(paragraphStyle)) {
+                // If the selection is collapsed, we remove the paragraph style from the paragraph containing the selection
+                if (selection.collapsed) {
+                    val paragraph =
+                        getRichParagraphByTextIndex(selection.min - 1) ?: return@recordHistory
+                    paragraph.paragraphStyle = paragraph.paragraphStyle.unmerge(paragraphStyle)
+                    clearLineBreakContinuations(paragraph)
                 }
+                // If the selection is not collapsed, we remove the paragraph style from all the paragraphs in the selection
+                else {
+                    val paragraphs = getRichParagraphListByTextRange(selection)
+                    if (paragraphs.isEmpty()) return@recordHistory
+                    paragraphs.fastForEach {
+                        it.paragraphStyle = it.paragraphStyle.unmerge(paragraphStyle)
+                        clearLineBreakContinuations(it)
+                    }
+                }
+                // We update the annotated string to reflect the changes
+                updateAnnotatedString()
+                // We update the current paragraph style to reflect the changes
+                updateCurrentParagraphStyle()
             }
-            // We update the annotated string to reflect the changes
-            updateAnnotatedString()
-            // We update the current paragraph style to reflect the changes
-            updateCurrentParagraphStyle()
         }
-    }
 
     public fun toggleUnorderedList(): Unit = recordHistory(CommitTrigger.Structural) {
         val paragraphs = getRichParagraphListByTextRange(selection)
@@ -1808,6 +1855,9 @@ public class RichTextState internal constructor(
      * @return true if the list level was increased or decreased, false otherwise.
      */
     internal fun onPreviewKeyEvent(event: KeyEvent): Boolean {
+        if (event.type == KeyEventType.KeyDown)
+            notePhysicalKeyEvent()
+
         // Undo/redo shortcuts - intercepted before BasicTextField's built-in handler
         // so rich-model snapshots rewind instead of plain-text TextFieldValue state.
         if (!suppressUndoShortcuts && event.type == KeyEventType.KeyDown && !event.isAltPressed) {
@@ -1818,6 +1868,7 @@ public class RichTextState internal constructor(
                         history.undo()
                         return true
                     }
+
                     Key.Z if event.isShiftPressed -> {
                         history.redo()
                         return true
@@ -2042,32 +2093,152 @@ public class RichTextState internal constructor(
                 if (added.contains('\n')) CommitTrigger.LineBreak
                 else CommitTrigger.Typing(addedText = added, caret = caret)
             }
+
             newText.length < oldText.length ->
                 CommitTrigger.Delete(caret = newTextFieldValue.selection.min)
             // Same-length replacement (autocorrect rewrite): its own undo group.
             newText != oldText ->
                 CommitTrigger.Structural
+
             newTextFieldValue.selection != textFieldValue.selection ->
                 CommitTrigger.SelectionJump
+
             else -> null
         }
     }
 
     internal fun onTextFieldValueChange(newTextFieldValue: TextFieldValue) {
         // Classify the change for history before any mutation happens.
-        val pendingHtml = pendingClipboardHtml
+        // With rich clipboard disabled, stashed HTML is ignored and the pasted text flows
+        // through the normal insertion path, inheriting styles at the caret like typed text.
+        val pendingHtml = pendingClipboardHtml.takeIf { config.richClipboardEnabled }
         val isPaste = pendingHtml != null &&
-            newTextFieldValue.text.length > textFieldValue.text.length
+                isPasteTextChange(textFieldValue, newTextFieldValue, pendingClipboardPlainText)
+        val replacedStyles =
+            if (isPaste) null
+            else captureReplacedSelectionStyles(textFieldValue, newTextFieldValue)
         val trigger: CommitTrigger? = when {
             isPaste -> CommitTrigger.Paste
             else -> classifyTextChange(newTextFieldValue)
         }
         val began = if (trigger != null) beginHistoryRecord(trigger) else false
+        val previousText = textFieldValue.text
+        val previousComposition = textFieldValue.composition
 
         try {
             onTextFieldValueChangeInner(newTextFieldValue, isPaste, pendingHtml)
+            if (replacedStyles != null) {
+                applyReplacedSelectionStyles(replacedStyles)
+            }
         } finally {
             if (trigger != null) finishHistoryRecord(trigger, began)
+            if (
+                newTextFieldValue.text != previousText ||
+                (previousComposition != null && newTextFieldValue.composition == null)
+            ) {
+                lastImeEditCaret = textFieldValue.selection.min
+                lastImeEditMs = currentMonotonicMs()
+            }
+        }
+    }
+
+    /**
+     * Whether the change from [old] to [new] is the paste that follows a clipboard read.
+     * With [expectedPlainText] available, a paste is recognized structurally: the old
+     * selection replaced by exactly that text (newline-normalized), which also covers
+     * pastes shorter than the replaced selection. Without it, the legacy grow-only
+     * heuristic applies, which keeps a stale stash from hijacking typing or deletion.
+     */
+    private fun isPasteTextChange(
+        old: TextFieldValue,
+        new: TextFieldValue,
+        expectedPlainText: String?,
+    ): Boolean {
+        if (expectedPlainText == null)
+            return new.text.length > old.text.length
+
+        val selMin = old.selection.min
+        val selMax = old.selection.max
+        val insertedLength = new.text.length - (old.text.length - (selMax - selMin))
+        if (insertedLength <= 0 || selMin + insertedLength > new.text.length) return false
+        if (!new.text.regionMatches(0, old.text, 0, selMin)) return false
+        if (!new.text.regionMatches(selMin + insertedLength, old.text, selMax, old.text.length - selMax)) return false
+
+        val inserted = new.text.substring(selMin, selMin + insertedLength)
+        return inserted.normalizeNewlines() == expectedPlainText.normalizeNewlines()
+    }
+
+    private fun String.normalizeNewlines(): String =
+        replace("\r\n", "\n").replace('\r', '\n')
+
+    /**
+     * The styles at the start of a non-collapsed selection an edit is about to replace,
+     * captured before the tree mutates so the inserted text can inherit them (the platform
+     * typing-attributes convention) instead of the style before the caret.
+     */
+    private class ReplacedSelectionStyles(
+        val insertedRange: TextRange,
+        val spanStyle: SpanStyle,
+        val richSpanStyle: RichSpanStyle,
+    )
+
+    @OptIn(ExperimentalRichTextApi::class)
+    private fun captureReplacedSelectionStyles(
+        old: TextFieldValue,
+        new: TextFieldValue,
+    ): ReplacedSelectionStyles? {
+        if (new.text == old.text) return null
+        val selMin = old.selection.min
+        val selMax = old.selection.max
+        if (selMin == selMax) return null
+        val insertedLength = new.text.length - (old.text.length - (selMax - selMin))
+        if (insertedLength <= 0 || selMin + insertedLength > new.text.length) return null
+        if (!new.text.regionMatches(0, old.text, 0, selMin)) return null
+        if (!new.text.regionMatches(selMin + insertedLength, old.text, selMax, old.text.length - selMax)) return null
+
+        val selectionStartSpan = getRichSpanByTextIndex(selMin, true) ?: return null
+        return ReplacedSelectionStyles(
+            insertedRange = TextRange(selMin, selMin + insertedLength),
+            spanStyle = selectionStartSpan.fullSpanStyle,
+            richSpanStyle = selectionStartSpan.fullStyle,
+        )
+    }
+
+    /**
+     * Restyles the text that replaced a selection to the captured selection-start styles.
+     * Runs inside the surrounding history record, so the edit stays a single undo entry.
+     * Rich span styles are only inherited when they accept edge text and are not atomic,
+     * so replacing a whole link or image never linkifies or atomizes the typed text.
+     */
+    @OptIn(ExperimentalRichTextApi::class)
+    private fun applyReplacedSelectionStyles(replaced: ReplacedSelectionStyles) {
+        val range = replaced.insertedRange
+        val insertedSpan = getRichSpanByTextIndex(range.min, true) ?: return
+        val currentSpanStyle = insertedSpan.fullSpanStyle
+        val currentRichSpanStyle = insertedSpan.fullStyle
+
+        val inheritRich = replaced.richSpanStyle.acceptsNewTextAtEdges && !replaced.richSpanStyle.isAtomic
+        val spanDiffers = currentSpanStyle != replaced.spanStyle
+        val richDiffers = inheritRich && currentRichSpanStyle != replaced.richSpanStyle
+        if (!spanDiffers && !richDiffers) return
+
+        val wasSuppressed = suppressHistoryRecording
+        suppressHistoryRecording = true
+        val oldToAddRichSpanStyle = toAddRichSpanStyle
+        val oldToRemoveRichSpanStyleKClass = toRemoveRichSpanStyleKClass
+        try {
+            if (spanDiffers) {
+                if (currentSpanStyle != SpanStyle()) removeSpanStyle(currentSpanStyle, range)
+                if (replaced.spanStyle != SpanStyle()) addSpanStyle(replaced.spanStyle, range)
+            }
+            if (richDiffers) {
+                if (currentRichSpanStyle !is RichSpanStyle.Default) removeRichSpan(currentRichSpanStyle, range)
+                if (replaced.richSpanStyle !is RichSpanStyle.Default) addRichSpan(replaced.richSpanStyle, range)
+            }
+        } finally {
+            toAddRichSpanStyle = oldToAddRichSpanStyle
+            toRemoveRichSpanStyleKClass = oldToRemoveRichSpanStyleKClass
+            suppressHistoryRecording = wasSuppressed
         }
     }
 
@@ -2078,6 +2249,7 @@ public class RichTextState internal constructor(
     ) {
         if (isPaste) {
             pendingClipboardHtml = null
+            pendingClipboardPlainText = null
             val position = selection.min
             // Suppress nested history captures during the remove+insert so the entire
             // paste is a single undo group attributable to the top-level trigger.
@@ -2092,6 +2264,7 @@ public class RichTextState internal constructor(
             return
         }
         pendingClipboardHtml = null
+        pendingClipboardPlainText = null
 
         // Auto-capitalize the first letter after a paragraph break (\n).
         // The library replaces '\n' with a space in the annotated string so the IME
@@ -2188,8 +2361,13 @@ public class RichTextState internal constructor(
                     val legacyStart = oldTextFieldValue.selection.min
                     val legacyDescribesChange =
                         legacyStart in 0..oldText.length &&
-                            newText.substring(0, legacyStart) == oldText.substring(0, legacyStart) &&
-                            newText.substring(legacyStart + insertedLength) == oldText.substring(legacyStart)
+                                newText.substring(0, legacyStart) == oldText.substring(
+                            0,
+                            legacyStart
+                        ) &&
+                                newText.substring(legacyStart + insertedLength) == oldText.substring(
+                            legacyStart
+                        )
                     handleAddingCharacters(
                         startTypeIndex = if (legacyDescribesChange) legacyStart else commonPrefix,
                         typedCharsCount = insertedLength,
@@ -2202,9 +2380,14 @@ public class RichTextState internal constructor(
                     val legacyMin = tempTextFieldValue.selection.min
                     val legacyDescribesChange =
                         legacyMin in 0..newText.length &&
-                            legacyMin + removedLength <= oldText.length &&
-                            oldText.substring(0, legacyMin) == newText.substring(0, legacyMin) &&
-                            oldText.substring(legacyMin + removedLength) == newText.substring(legacyMin)
+                                legacyMin + removedLength <= oldText.length &&
+                                oldText.substring(0, legacyMin) == newText.substring(
+                            0,
+                            legacyMin
+                        ) &&
+                                oldText.substring(legacyMin + removedLength) == newText.substring(
+                            legacyMin
+                        )
                     handleRemovingCharacters(
                         minRemoveIndex = if (legacyDescribesChange) legacyMin else commonPrefix,
                         removedCharsCount = removedLength,
@@ -2219,10 +2402,12 @@ public class RichTextState internal constructor(
                     val selMax = oldTextFieldValue.selection.max
                     val selReplacementLength = newText.length - selMin - (oldText.length - selMax)
                     val selectionDescribesChange = !oldTextFieldValue.selection.collapsed &&
-                        selReplacementLength >= 0 &&
-                        selMin + selReplacementLength <= newText.length &&
-                        newText.substring(0, selMin) == oldText.substring(0, selMin) &&
-                        newText.substring(selMin + selReplacementLength) == oldText.substring(selMax)
+                            selReplacementLength >= 0 &&
+                            selMin + selReplacementLength <= newText.length &&
+                            newText.substring(0, selMin) == oldText.substring(0, selMin) &&
+                            newText.substring(selMin + selReplacementLength) == oldText.substring(
+                        selMax
+                    )
 
                     val removeStart: Int
                     val removeEnd: Int
@@ -2257,8 +2442,8 @@ public class RichTextState internal constructor(
                         val insertPosition = textFieldValue.selection.min
                             .coerceIn(0, textFieldValue.text.length)
                         val stepTwoText = textFieldValue.text.substring(0, insertPosition) +
-                            replacement +
-                            textFieldValue.text.substring(insertPosition)
+                                replacement +
+                                textFieldValue.text.substring(insertPosition)
                         // If the removal didn't rewrite surrounding text, the IME's
                         // reported caret is still valid; keep it.
                         tempTextFieldValue = actualNewTextFieldValue.copy(
@@ -2280,6 +2465,28 @@ public class RichTextState internal constructor(
                 }
             }
         } else if (tempTextFieldValue.selection != textFieldValue.selection) {
+            if (isImeBoundarySpaceRefresh(oldTextFieldValue, tempTextFieldValue)) {
+                // Same-word suggestion pick at a paragraph end (#779): the IME batch
+                // (Gboard setSelection + commitText, Samsung deleteSurroundingText +
+                // commitText) nets to unchanged text with the caret stepped over the
+                // paragraph separator. Materialize the space the IME believes it
+                // committed so the caret stays at the end of the current paragraph.
+                val boundary = oldTextFieldValue.selection.min
+                val text = tempTextFieldValue.text
+                tempTextFieldValue = tempTextFieldValue.copy(
+                    text = text.substring(0, boundary) + " " + text.substring(boundary),
+                    selection = TextRange(boundary + 1),
+                )
+                justInsertedListParagraph = false
+                handleAddingCharacters(
+                    startTypeIndex = boundary,
+                    typedCharsCount = 1,
+                    positionFromSelection = false,
+                )
+                updateTextFieldValue()
+                return
+            }
+
             val gestureAdjusted = adjustGestureSelection(tempTextFieldValue.selection)
             if (gestureAdjusted != tempTextFieldValue.selection)
                 tempTextFieldValue = tempTextFieldValue.copy(selection = gestureAdjusted)
@@ -2293,6 +2500,66 @@ public class RichTextState internal constructor(
 
         // Update text field value
         updateTextFieldValue()
+    }
+
+    /**
+     * True when a selection-only change matches the IME "trailing space refresh"
+     * a suggestion pick performs at a paragraph end (#779): the caret steps
+     * across the paragraph separator while either the picked word's composition,
+     * ending exactly at the boundary, is committed in the same value update
+     * (single-batch pick), or an IME edit that ended exactly at the boundary
+     * happened moments before (split pick: word commit and space refresh arrive
+     * as separate value updates). Plain caret navigation matches neither signal;
+     * press and hardware-key driven moves are excluded explicitly.
+     */
+    private fun isImeBoundarySpaceRefresh(
+        oldValue: TextFieldValue,
+        newValue: TextFieldValue,
+    ): Boolean {
+        if (singleParagraphMode) return false
+        if (lastPressPosition != null) return false
+        if (!oldValue.selection.collapsed || !newValue.selection.collapsed) return false
+        val boundary = oldValue.selection.min
+        if (newValue.selection.min != boundary + 1) return false
+        if (newValue.composition != null) return false
+
+        val composition = oldValue.composition
+        val commitsCompositionAtBoundary =
+            composition != null && composition.max == boundary
+        val lastEditMs = lastImeEditMs
+        val followsImeEditAtBoundary =
+            composition == null &&
+                    lastImeEditCaret == boundary &&
+                    lastEditMs != null &&
+                    currentMonotonicMs() - lastEditMs <= ImeEditFollowUpWindowMs
+        if (!commitsCompositionAtBoundary && !followsImeEditAtBoundary) return false
+
+        val lastKeyMs = lastPhysicalKeyEventMs
+        if (lastKeyMs != null && currentMonotonicMs() - lastKeyMs <= PhysicalKeyNavigationWindowMs)
+            return false
+        return isParagraphSeparatorIndex(boundary)
+    }
+
+    /**
+     * True when [index] is the position of the separator space that follows a
+     * non-last paragraph in the raw text.
+     */
+    private fun isParagraphSeparatorIndex(index: Int): Boolean {
+        var position = 0
+        for (i in 0 until richParagraphList.lastIndex) {
+            position += paragraphLength(richParagraphList[i])
+            if (position == index) return true
+            if (position > index) return false
+            position++
+        }
+        return false
+    }
+
+    private fun paragraphLength(paragraph: RichParagraph): Int {
+        fun spanLength(span: RichSpan): Int =
+            span.text.length + span.children.sumOf { spanLength(it) }
+        return paragraph.type.startRichSpan.text.length +
+                paragraph.children.sumOf { spanLength(it) }
     }
 
     /**
@@ -2345,7 +2612,7 @@ public class RichTextState internal constructor(
             // breaks selection on Android (#730, #731).
             val maskAffected =
                 (!textFieldValue.selection.collapsed || !tempTextFieldValue.selection.collapsed) &&
-                    treeHasBackgroundSpans()
+                        treeHasBackgroundSpans()
             if (maskAffected) {
                 updateAnnotatedString(tempTextFieldValue)
             } else {
@@ -2387,9 +2654,9 @@ public class RichTextState internal constructor(
             val resolvedStyle =
                 if (richSpanStyle is RichSpanStyle.Token)
                     findTrigger(richSpanStyle.triggerId)?.style(config)
-                        ?: richSpanStyle.spanStyle(config)
+                        ?: richSpanStyle.getSpanStyle(config)
                 else
-                    richSpanStyle.spanStyle(config)
+                    richSpanStyle.getSpanStyle(config)
             if (resolvedStyle.background.isSpecified) return true
 
             return richSpan.children.any { spanHasBackground(it) }
@@ -2900,19 +3167,19 @@ public class RichTextState internal constructor(
                 // and restore the prefix instead of demoting. See PR #722.
                 val isImeStartTextEcho =
                     justInsertedListParagraph &&
-                    textFieldValue.selection.collapsed &&
-                    minParagraphOldType is ConfigurableListLevel &&
-                    minRichSpan.paragraph.isEmpty() &&
-                    removedCharsCount == minParagraphStartTextLength &&
-                    minRemoveIndex == minParagraphFirstChildMinIndex - minParagraphStartTextLength
+                            textFieldValue.selection.collapsed &&
+                            minParagraphOldType is ConfigurableListLevel &&
+                            minRichSpan.paragraph.isEmpty() &&
+                            removedCharsCount == minParagraphStartTextLength &&
+                            minRemoveIndex == minParagraphFirstChildMinIndex - minParagraphStartTextLength
 
                 if (isImeStartTextEcho) {
                     val startText = minRichSpan.paragraph.type.startText
                     val insertAt = minRemoveIndex.coerceIn(0, tempTextFieldValue.text.length)
                     tempTextFieldValue = tempTextFieldValue.copy(
                         text = tempTextFieldValue.text.substring(0, insertAt) +
-                            startText +
-                            tempTextFieldValue.text.substring(insertAt),
+                                startText +
+                                tempTextFieldValue.text.substring(insertAt),
                         selection = TextRange(
                             (tempTextFieldValue.selection.start + startText.length)
                                 .coerceAtLeast(0),
@@ -2951,8 +3218,8 @@ public class RichTextState internal constructor(
         val maxPrefixStart = maxParagraphFirstChildMinIndex - maxParagraphStartTextLength
         val removalCutsMaxPrefix =
             maxParagraphStartTextLength > 0 &&
-                maxRemoveIndex > maxPrefixStart &&
-                maxRemoveIndex < maxParagraphFirstChildMinIndex
+                    maxRemoveIndex > maxPrefixStart &&
+                    maxRemoveIndex < maxParagraphFirstChildMinIndex
 
         // Handle Remove the max paragraph custom text
         if (
@@ -3631,7 +3898,9 @@ public class RichTextState internal constructor(
                     richSpan.richSpanStyle
             },
     ) {
-        if (richSpanFullSpanStyle == newSpanStyle && newRichSpanStyle::class == richSpan.richSpanStyle::class) return
+        // Reference comparison: a same-class rich span style with a different value (or a
+        // re-applied equal instance carrying a new payload) must still replace the stored one.
+        if (richSpanFullSpanStyle == newSpanStyle && newRichSpanStyle === richSpan.richSpanStyle) return
 
         if (
             (toRemoveSpanStyle == SpanStyle() || !richSpanFullSpanStyle.isSpecifiedFieldsEquals(
@@ -3953,11 +4222,12 @@ public class RichTextState internal constructor(
                     index + 1,
                     toShiftRichSpanList
                 )
-            }
 
-            // Remove empty RichSpan.
-            if (previousRichSpan?.isEmpty() == true) {
-                richSpan.paragraph.children.removeAt(index)
+                // Remove empty RichSpan. Guarded by the index check: previousRichSpan may
+                // be nested rather than a direct child, in which case indexOf returns -1.
+                if (previousRichSpan?.isEmpty() == true) {
+                    richSpan.paragraph.children.removeAt(index)
+                }
             }
         } else {
             val index = parentRichSpan.children.indexOf(previousRichSpan)
@@ -3966,11 +4236,11 @@ public class RichTextState internal constructor(
                     index + 1,
                     toShiftRichSpanList
                 )
-            }
 
-            // Remove empty RichSpan.
-            if (previousRichSpan?.isEmpty() == true) {
-                parentRichSpan.children.removeAt(index)
+                // Remove empty RichSpan. Guarded by the index check, same as above.
+                if (previousRichSpan?.isEmpty() == true) {
+                    parentRichSpan.children.removeAt(index)
+                }
             }
         }
 
@@ -4157,7 +4427,15 @@ public class RichTextState internal constructor(
             richSpan.textRange.min + beforeText.length
         )
 
-        // We don't copy the current rich span style to the new rich span
+        // A mid-span split keeps the rich span style on both halves. Empty tails start
+        // clean (the empty-paragraph case is styled by preserveStyleOnEmptyLine), and an
+        // atomic span's style is only carried along when the whole span moves.
+        val richSpanFullStyle = richSpan.fullStyle
+        val newRichSpanStyle =
+            if (afterText.isEmpty() || (richSpanFullStyle.isAtomic && beforeText.isNotEmpty()))
+                RichSpanStyle.Default
+            else
+                richSpanFullStyle
         val newRichSpan = RichSpan(
             paragraph = newRichParagraph,
             parent = null,
@@ -4167,6 +4445,7 @@ public class RichTextState internal constructor(
                 startIndex + afterText.length
             ),
             spanStyle = richSpan.fullSpanStyle,
+            richSpanStyle = newRichSpanStyle,
         )
 
         newRichParagraph.children.add(newRichSpan)
@@ -4760,8 +5039,8 @@ public class RichTextState internal constructor(
 
     private fun isSelectionGestureLive(): Boolean =
         treatSelectionChangesAsGesture ||
-            selectionGesturePressed ||
-            selectionGestureLastActivity?.let { it.elapsedNow() < SelectionGestureGrace } == true
+                selectionGesturePressed ||
+                selectionGestureLastActivity?.let { it.elapsedNow() < SelectionGestureGrace } == true
 
     /**
      * Corrects the moving edge of a drag selection: it may not extend below the
@@ -5090,7 +5369,7 @@ public class RichTextState internal constructor(
      */
     public fun setHtml(html: String): RichTextState {
         history.onProgrammaticReplace()
-        val richParagraphList = RichTextStateHtmlParser.encode(html, config).richParagraphList
+        val richParagraphList = RichTextStateHtmlParser.encode(html, spanStyleRegistry, config).richParagraphList
         updateRichParagraphList(richParagraphList)
         return this
     }
@@ -5101,7 +5380,7 @@ public class RichTextState internal constructor(
      * @param html The html content to insert.
      */
     public fun insertHtmlAfterSelection(html: String) {
-        val newParagraphs = RichTextStateHtmlParser.encode(html).richParagraphList
+        val newParagraphs = RichTextStateHtmlParser.encode(html, spanStyleRegistry).richParagraphList
         val position = selection.max
 
         selection = TextRange(selection.max)
@@ -5133,7 +5412,7 @@ public class RichTextState internal constructor(
      * @param position The position at which to insert the html content.
      */
     public fun insertHtml(html: String, position: Int) {
-        val newParagraphs = RichTextStateHtmlParser.encode(html).richParagraphList
+        val newParagraphs = RichTextStateHtmlParser.encode(html, spanStyleRegistry).richParagraphList
 
         insertParagraphs(
             newParagraphs = newParagraphs,
@@ -5148,7 +5427,7 @@ public class RichTextState internal constructor(
      */
     public fun setMarkdown(markdown: String): RichTextState {
         history.onProgrammaticReplace()
-        val richParagraphList = RichTextStateMarkdownParser.encode(markdown).richParagraphList
+        val richParagraphList = RichTextStateMarkdownParser.encode(markdown, spanStyleRegistry).richParagraphList
         updateRichParagraphList(richParagraphList)
         return this
     }
@@ -5159,7 +5438,7 @@ public class RichTextState internal constructor(
      * @param markdown The markdown content to insert.
      */
     public fun insertMarkdownAfterSelection(markdown: String) {
-        val newParagraphs = RichTextStateMarkdownParser.encode(markdown).richParagraphList
+        val newParagraphs = RichTextStateMarkdownParser.encode(markdown, spanStyleRegistry).richParagraphList
         val position = selection.max
 
         selection = TextRange(selection.max)
@@ -5191,7 +5470,7 @@ public class RichTextState internal constructor(
      * @param position The position at which to insert the markdown content.
      */
     public fun insertMarkdown(markdown: String, position: Int) {
-        val newParagraphs = RichTextStateMarkdownParser.encode(markdown).richParagraphList
+        val newParagraphs = RichTextStateMarkdownParser.encode(markdown, spanStyleRegistry).richParagraphList
 
         insertParagraphs(
             newParagraphs = newParagraphs,
@@ -5305,13 +5584,26 @@ public class RichTextState internal constructor(
      *
      * @param newRichParagraphList The [RichParagraph]s to update the [RichTextState] with.
      */
-    internal fun updateRichParagraphList(newRichParagraphList: List<RichParagraph>) {
+    internal fun updateRichParagraphList(
+        newRichParagraphList: List<RichParagraph>,
+        newSelection: TextRange? = null,
+    ) {
         richParagraphList.clear()
         richParagraphList.addAll(newRichParagraphList)
-        updateRichParagraphList()
+        updateRichParagraphList(newSelection = newSelection)
     }
 
-    internal fun updateRichParagraphList() {
+    /**
+     * Rebuilds the annotated string and text field value from the paragraph tree.
+     *
+     * @param newSelection Selection to apply, coerced into the new text bounds; null keeps
+     * the previous selection adjusted by the length delta.
+     * @param newComposition Composition to keep (dropped when out of bounds); null clears it.
+     */
+    internal fun updateRichParagraphList(
+        newSelection: TextRange? = null,
+        newComposition: TextRange? = null,
+    ) {
         if (richParagraphList.isEmpty())
             richParagraphList.add(RichParagraph())
 
@@ -5367,14 +5659,24 @@ public class RichTextState internal constructor(
             }
         }
 
-        val selectionIndex =
-            (textFieldValue.selection.min + (annotatedString.text.length - beforeTextLength))
-                .coerceIn(0, annotatedString.text.length)
+        val textLength = annotatedString.text.length
+        val selection =
+            if (newSelection != null)
+                TextRange(
+                    newSelection.start.coerceIn(0, textLength),
+                    newSelection.end.coerceIn(0, textLength),
+                )
+            else
+                TextRange(
+                    (textFieldValue.selection.min + (textLength - beforeTextLength))
+                        .coerceIn(0, textLength)
+                )
 
         styledRichSpanList.clear()
         textFieldValue = TextFieldValue(
             text = annotatedString.text,
-            selection = TextRange(selectionIndex),
+            selection = selection,
+            composition = newComposition?.takeIf { it.min >= 0 && it.max <= textLength },
         )
         // Snapshot by value: see the matching note in `updateAnnotatedString`.
         val transformed = annotatedString
@@ -5476,13 +5778,17 @@ public class RichTextState internal constructor(
      * @param range The [TextRange] to extract.
      * @return A new [RichTextState] with only the content in the range.
      */
-    private fun extractRangeState(range: TextRange): RichTextState {
+    private fun extractRangeState(
+        range: TextRange,
+        preserveListNumbers: Boolean = false,
+    ): RichTextState {
         val textLength = annotatedString.text.length
         val rangeStart = range.min.coerceIn(0, textLength)
         val rangeEnd = range.max.coerceIn(0, textLength)
 
         if (rangeStart >= rangeEnd) {
             return RichTextState(listOf(RichParagraph()))
+                .also { it.spanStyleRegistry.copyFrom(spanStyleRegistry) }
         }
 
         val resultParagraphs = mutableListOf<RichParagraph>()
@@ -5514,6 +5820,15 @@ public class RichTextState internal constructor(
             // This paragraph has content within the range, copy and trim
             val newParagraph = paragraph.copy()
 
+            // Document snapshots pin the visible number as the copy's start value, since
+            // the extracted state renumbers first-at-level items from startFrom. Clipboard
+            // copies keep the default and deliberately restart at 1.
+            if (preserveListNumbers) {
+                (paragraph.type as? OrderedList)?.let { orderedList ->
+                    newParagraph.type = orderedList.copy(startFrom = orderedList.number)
+                }
+            }
+
             // Trim children spans to only include text within [rangeStart, rangeEnd)
             trimSpanList(newParagraph.children, rangeStart, rangeEnd)
             newParagraph.removeEmptyChildren()
@@ -5525,7 +5840,10 @@ public class RichTextState internal constructor(
             resultParagraphs.add(RichParagraph())
         }
 
+        // The extracted state serializes through its own registry (e.g. toHtml(range) on
+        // every clipboard copy), so it must carry the source state's registrations.
         return RichTextState(resultParagraphs)
+            .also { it.spanStyleRegistry.copyFrom(spanStyleRegistry) }
     }
 
     /**
@@ -5628,6 +5946,82 @@ public class RichTextState internal constructor(
     public fun toMarkdown(range: TextRange): String {
         val state = extractRangeState(range)
         return RichTextStateMarkdownParser.decode(state)
+    }
+
+    /**
+     * Returns an immutable, structural snapshot of the editor content.
+     *
+     * Two states with the same visible content and styling return equal documents, which makes
+     * this the right value for test assertions and change detection. Like [toHtml], this is a
+     * plain conversion; to observe content changes, observe [annotatedString] and convert:
+     * `snapshotFlow { state.annotatedString }.map { state.toRichTextDocument() }`.
+     */
+    @ExperimentalRichTextApi
+    public fun toRichTextDocument(): RichTextDocument {
+        return RichTextDocumentEncoder.encode(this)
+    }
+
+    /**
+     * Returns a [RichTextDocument] containing only the content inside [range].
+     *
+     * @param range The [TextRange] to snapshot.
+     */
+    @ExperimentalRichTextApi
+    public fun toRichTextDocument(range: TextRange): RichTextDocument {
+        return RichTextDocumentEncoder.encode(
+            extractRangeState(range, preserveListNumbers = true),
+        )
+    }
+
+    /**
+     * Replaces the editor content with [document]. Undo history is cleared, matching [setHtml].
+     *
+     * @param document The [RichTextDocument] to load.
+     * @param selection The selection to apply after the load, coerced into the new text bounds.
+     * When null, the selection moves to the end.
+     */
+    @ExperimentalRichTextApi
+    public fun setRichTextDocument(
+        document: RichTextDocument,
+        selection: TextRange? = null,
+    ): RichTextState {
+        history.onProgrammaticReplace()
+        // The rebuild coerces the selection into the new text bounds, so MAX_VALUE lands
+        // the caret at the end of the loaded content.
+        updateRichParagraphList(
+            RichTextDocumentDecoder.decode(document),
+            newSelection = selection ?: TextRange(Int.MAX_VALUE),
+        )
+        return this
+    }
+
+    /**
+     * Re-resolves all span styles from the current tree without changing the content, the
+     * selection, the IME composition, staged style toggles, or the undo history. Call this
+     * after an external resource a custom [RichSpanStyle] depends on (for example an
+     * async-loaded font) becomes available, since style lambdas are otherwise only
+     * re-evaluated on content changes.
+     */
+    @ExperimentalRichTextApi
+    public fun invalidateStyles() {
+        val currentTextFieldValue = textFieldValue
+        // The rebuild resets staged (collapsed-selection) style toggles; a pure style
+        // refresh must not swallow them, so capture and restore around it.
+        val pendingAddSpanStyle = toAddSpanStyle
+        val pendingRemoveSpanStyle = toRemoveSpanStyle
+        val pendingAddRichSpanStyle = toAddRichSpanStyle
+        val pendingRemoveRichSpanStyleKClass = toRemoveRichSpanStyleKClass
+
+        updateRichParagraphList(
+            newSelection = currentTextFieldValue.selection,
+            newComposition = currentTextFieldValue.composition,
+        )
+
+        toAddSpanStyle = pendingAddSpanStyle
+        toRemoveSpanStyle = pendingRemoveSpanStyle
+        toAddRichSpanStyle = pendingAddRichSpanStyle
+        toRemoveRichSpanStyleKClass = pendingRemoveRichSpanStyleKClass
+        updateCurrentSpanStyle()
     }
 
     /**

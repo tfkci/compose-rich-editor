@@ -8,7 +8,7 @@ plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.composeMultiplatform)
-    alias(libs.plugins.androidLibrary)
+    alias(libs.plugins.androidKotlinMultiplatformLibrary)
     alias(libs.plugins.bcv)
     id("module.publication")
 }
@@ -17,8 +17,20 @@ kotlin {
     explicitApi()
     applyDefaultHierarchyTemplate()
 
-    androidTarget {
-        publishLibraryVariants("release")
+    android {
+        namespace = "com.mohamedrejeb.richeditor.compose"
+        compileSdk = libs.versions.android.compileSdk.get().toInt()
+        minSdk = libs.versions.android.minSdk.get().toInt()
+
+        withHostTestBuilder {}
+
+        optimization {
+            consumerKeepRules.apply {
+                publish = true
+                file("proguard-rules.pro")
+            }
+        }
+
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -38,6 +50,7 @@ kotlin {
                 enabled = false
             }
         }
+        binaries.executable()
     }
 
     wasmJs {
@@ -46,6 +59,7 @@ kotlin {
                 enabled = true
             }
         }
+        binaries.executable()
     }
 
     iosArm64()
@@ -65,21 +79,6 @@ kotlin {
         implementation(libs.jetbrains.markdown)
     }
 
-    // androidx.compose.ui.platform.AndroidClipboard is an `internal` class up to ui 1.11 but a public interface
-    // from ui 1.12. Foundation 1.12's text-selection toolbar calls Clipboard.nativeClipboard, which only accepts
-    // AndroidClipboard instances, so the Android clipboard wrapper has to implement it. Android consumers
-    // therefore need ui >= 1.12 (Gradle's consistent resolution forbids a compile-only override).
-    sourceSets.androidMain.dependencies {
-        implementation("androidx.compose.ui:ui-android:1.12.1")
-    }
-
-    sourceSets.named("androidUnitTest").configure {
-        dependencies {
-            implementation(kotlin("test"))
-            implementation("androidx.compose.ui:ui-android:1.12.1")
-        }
-    }
-
     sourceSets.commonTest.dependencies {
         implementation(kotlin("test"))
         implementation(libs.compose.ui.test)
@@ -91,28 +90,9 @@ kotlin {
     }
 }
 
-android {
-    namespace = "com.mohamedrejeb.richeditor.compose"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
-
-    defaultConfig {
-        minSdk = libs.versions.android.minSdk.get().toInt()
-        consumerProguardFile("proguard-rules.pro")
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
 apiValidation {
     @OptIn(kotlinx.validation.ExperimentalBCVApi::class)
     klib {
         enabled = true
     }
 }
-// ui 1.12 (needed to implement AndroidClipboard, see androidMain dependencies) declares minAgpVersion 9.1, but this
-// library is still built with AGP 8.x. The check only guards apps that dex those dependencies; consumers (Daynote)
-// build with AGP 9, so skip it for this library module.
-tasks.matching { it.name.matches(Regex("check.*AarMetadata")) }.configureEach { enabled = false }

@@ -20,17 +20,28 @@ import com.mohamedrejeb.richeditor.utils.InlineContentPlaceholder
 import com.mohamedrejeb.richeditor.utils.customMerge
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
-import androidx.compose.ui.util.fastForEachReversed
 import com.mohamedrejeb.richeditor.paragraph.type.ConfigurableListLevel
 import com.mohamedrejeb.richeditor.utils.diff
 
 internal object RichTextStateHtmlParser : RichTextStateParser<String> {
 
     @OptIn(ExperimentalRichTextApi::class)
-    override fun encode(input: String): RichTextState = encode(input, config = null)
+    override fun encode(input: String): RichTextState =
+        encode(input, RichSpanStyleRegistry())
 
+    /**
+     * Parses [input] resolving custom spans (`data-richeditor-kind`) through [registry],
+     * which should be the target state's [RichTextState.spanStyleRegistry].
+     *
+     * When [config] is provided, new unordered list paragraphs take their bullet style
+     * from it (unless the `<ul>` carries a `data-bullet` attribute, which always wins).
+     */
     @OptIn(ExperimentalRichTextApi::class)
-    fun encode(input: String, config: RichTextConfig?): RichTextState {
+    fun encode(
+        input: String,
+        registry: RichSpanStyleRegistry,
+        config: RichTextConfig? = null,
+    ): RichTextState {
         val openedTags = mutableListOf<Pair<String, Map<String, String>>>()
         val stringBuilder = StringBuilder()
         val richParagraphList = mutableListOf(RichParagraph())
@@ -39,6 +50,10 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
         // Blank-looking paragraphs that are real content (empty <li>, entity-encoded
         // whitespace) and must survive recycling and the blank-paragraph cleanup.
         val preservedBlankParagraphs = mutableSetOf<RichParagraph>()
+        // Whether each currently open <p>/heading came from an explicit tag; implied
+        // opens (Ksoup normalizing invalid nesting) must not preserve blank
+        // paragraphs on close. See #779.
+        val explicitParagraphOpens = mutableListOf<Boolean>()
         var currentRichSpan: RichSpan? = null
         var currentListLevel = 0
         // Tracks the next item number per list nesting level for ordered lists.
@@ -95,11 +110,17 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                     preservedBlankParagraphs.add(currentRichParagraph)
                 }
             }
-            .onOpenTag { name, attributes, _ ->
+            .onOpenTag { name, attributes, isImplied ->
                 val lastOpenedTag = openedTags.lastOrNull()?.first
                 val lastOpenedTagAttributes = openedTags.lastOrNull()?.second ?: emptyMap()
 
                 openedTags.add(name to attributes)
+
+                // Pair paragraph-like opens with their closes so an explicitly empty
+                // element can be told apart from Ksoup's browser-style normalization
+                // of invalid nesting (implied opens/closes). See #779.
+                if (name == "p" || name in HeadingStyle.headingTags)
+                    explicitParagraphOpens.add(!isImplied)
 
                 if (name in skippedHtmlElements) {
                     return@onOpenTag
@@ -176,6 +197,12 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                         else
                             RichParagraph()
 
+                    // A recycled paragraph stops being the spare added after the
+                    // previous block close; forget its spare bookkeeping so an
+                    // explicitly empty element closing on it can be detected (#779).
+                    if (isCurrentRichParagraphBlank)
+                        toKeepEmptyParagraphIndexSet.remove(richParagraphList.lastIndex)
+
                     // Only assign paragraph type if not already handled above
                     val paragraphType: ParagraphType =
                         if (isFirstLiInBlankParagraph)
@@ -221,7 +248,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                         currentRichSpan = null
                     }
                 } else if (name != BrElement) {
-                    val richSpanStyle = encodeHtmlElementToRichSpanStyle(name, attributes)
+                    val richSpanStyle = encodeHtmlElementToRichSpanStyle(name, attributes, registry)
 
                     val currentRichParagraph = richParagraphList.last()
                     val newRichSpan = RichSpan(paragraph = currentRichParagraph)
@@ -272,7 +299,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                             val cssSpanStyle = CssEncoder.parseCssStyleMapToSpanStyle(cssStyleMap)
                             val tagSpanStyle = htmlElementsSpanStyleEncodeMap[name]
                             val tagWithCssSpanStyle = cssSpanStyle.customMerge(tagSpanStyle)
-                            val richSpanStyle = encodeHtmlElementToRichSpanStyle(name, attributes)
+                            val richSpanStyle = encodeHtmlElementToRichSpanStyle(name, attributes, registry)
 
                             val newRichSpan = RichSpan(
                                 children = mutableListOf(),
@@ -296,8 +323,14 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                     }
                 }
             }
-            .onCloseTag { name, _ ->
+            .onCloseTag { name, isImplied ->
                 openedTags.removeLastOrNull()
+
+                val isExplicitParagraphPair =
+                    if (name == "p" || name in HeadingStyle.headingTags)
+                        (explicitParagraphOpens.removeLastOrNull() == true) && !isImplied
+                    else
+                        false
 
                 val lastRichParagraph = richParagraphList.lastOrNull()
                 val isCurrentRichParagraphBlank = lastRichParagraph?.isBlank() == true &&
@@ -310,6 +343,23 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                             preservedBlankParagraphs.add(paragraph)
                         }
                     }
+                }
+
+                // An explicitly closed empty <p> or heading is an intentional blank
+                // line; protect its paragraph from being recycled by the next block
+                // open and from the final blank-paragraph sweep (#779). Paragraphs
+                // created by <br>, left over from an inner block close, or produced
+                // by Ksoup's implied open/close normalization keep their existing
+                // handling.
+                if (
+                    isExplicitParagraphPair &&
+                    lastRichParagraph != null &&
+                    isCurrentRichParagraphBlank &&
+                    !lastRichParagraph.isFromLineBreak &&
+                    richParagraphList.lastIndex !in lineBreakParagraphIndexSet &&
+                    richParagraphList.lastIndex !in toKeepEmptyParagraphIndexSet
+                ) {
+                    preservedBlankParagraphs.add(lastRichParagraph)
                 }
 
                 val isCurrentTagBlockElement = name in htmlBlockElements && name != "li"
@@ -405,7 +455,10 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
         )
     }
 
+    @OptIn(ExperimentalRichTextApi::class)
     override fun decode(richTextState: RichTextState): String {
+        val registry = richTextState.spanStyleRegistry
+
         if (richTextState.richParagraphList.isEmpty())
             return "<p></p>"
 
@@ -501,6 +554,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                             richSpan = richSpan,
                             headingStyle = headingStyle,
                             textContext = textContext,
+                            registry = registry,
                         )
                     )
                 }
@@ -619,6 +673,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                             richSpan = richSpan,
                             headingStyle = headingStyle,
                             textContext = textContext,
+                            registry = registry,
                         )
                     )
                 }
@@ -673,6 +728,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
         parentFormattingTags: List<String> = emptyList(),
         headingStyle: HeadingStyle = HeadingStyle.Normal,
         textContext: HtmlTextEmitContext = HtmlTextEmitContext(afterCollapsibleSpace = false),
+        registry: RichSpanStyleRegistry,
     ): String {
         val stringBuilder = StringBuilder()
 
@@ -680,7 +736,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
         if (richSpan.isEmpty()) return ""
 
         // Get HTML element and attributes
-        val spanHtml = decodeHtmlElementFromRichSpanStyle(richSpan.richSpanStyle)
+        val spanHtml = decodeHtmlElementFromRichSpanStyle(richSpan.richSpanStyle, registry)
         val tagName = spanHtml.first
         val tagAttributes = spanHtml.second
 
@@ -747,6 +803,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                     parentFormattingTags = parentFormattingTags + htmlTags,
                     headingStyle = headingStyle,
                     textContext = textContext,
+                    registry = registry,
                 )
             )
         }
@@ -770,6 +827,7 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
     private fun encodeHtmlElementToRichSpanStyle(
         tagName: String,
         attributes: Map<String, String>,
+        registry: RichSpanStyleRegistry,
     ): RichSpanStyle =
         when (tagName) {
             "a" ->
@@ -787,9 +845,12 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                 )
 
             "span" -> {
+                val customKind = attributes[CustomSpanKindAttr]
                 val triggerId = attributes["data-trigger"]
                 val tokenId = attributes["data-id"]
-                if (!triggerId.isNullOrEmpty() && !tokenId.isNullOrEmpty()) {
+                if (customKind != null) {
+                    decodeCustomSpanStyle(customKind, attributes[CustomSpanAttrsAttr], registry)
+                } else if (!triggerId.isNullOrEmpty() && !tokenId.isNullOrEmpty()) {
                     // Label is filled in at close-tag time once the inner text has accumulated.
                     RichSpanStyle.Token(
                         triggerId = triggerId,
@@ -806,11 +867,32 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
         }
 
     /**
+     * Resolves a custom span through [registry]. HTML import is lenient by design (foreign
+     * clipboard content must never fail a paste), so an unregistered kind, an opted-out
+     * format, or a failing decoder all degrade to plain text instead of throwing.
+     */
+    @OptIn(ExperimentalRichTextApi::class)
+    fun decodeCustomSpanStyle(
+        kind: String,
+        attrsPayload: String?,
+        registry: RichSpanStyleRegistry,
+    ): RichSpanStyle {
+        val descriptor = registry.find(kind, RichTextFormat.Html)
+            ?: return RichSpanStyle.Default
+        return try {
+            descriptor.decode(decodeCustomSpanAttrs(attrsPayload.orEmpty()))
+        } catch (_: Exception) {
+            null
+        } ?: RichSpanStyle.Default
+    }
+
+    /**
      * Decodes HTML elements from [RichSpanStyle].
      */
     @OptIn(ExperimentalRichTextApi::class)
     private fun decodeHtmlElementFromRichSpanStyle(
         richSpanStyle: RichSpanStyle,
+        registry: RichSpanStyleRegistry,
     ): Pair<String, Map<String, String>> =
         when (richSpanStyle) {
             is RichSpanStyle.Link ->
@@ -838,8 +920,21 @@ internal object RichTextStateHtmlParser : RichTextStateParser<String> {
                     "data-id" to richSpanStyle.id,
                 )
 
-            else ->
+            is RichSpanStyle.Default ->
                 "span" to emptyMap()
+
+            else -> {
+                val descriptor = registry.findForStyle(richSpanStyle, RichTextFormat.Html)
+                if (descriptor != null) {
+                    val attrs = descriptor.encode(richSpanStyle)
+                    "span" to buildMap {
+                        put(CustomSpanKindAttr, descriptor.kind)
+                        if (attrs.isNotEmpty()) put(CustomSpanAttrsAttr, encodeCustomSpanAttrs(attrs))
+                    }
+                } else {
+                    "span" to emptyMap()
+                }
+            }
         }
 
     /**
